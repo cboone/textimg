@@ -1,253 +1,252 @@
-# Plan: Extract textimg into a Library
+# Plan: Convert textimg into a Pure Library
+
+## Goal
+
+Transform this fork into a pure Go library. Remove all CLI code (Cobra, `main.go`, flag handling). The upstream repo keeps the CLI; this repo becomes `import`-able.
 
 ## Current State
 
-The textimg codebase is organized into focused packages (`parser`, `token`, `image`, `color`, `config`, `log`), but two things prevent it from being usable as a Go library:
+The repo has clean, decoupled sub-packages (`parser`, `token`, `image`, `color`) that already work independently. The CLI concerns live in:
 
-1. **The orchestration logic lives in `package main`** (`root.go:RunRootCommand`) — callers can't import it.
-2. **`config.Config.Adjust()` mixes CLI/OS concerns with core logic** — it reads stdin, detects terminals, creates files, reads environment variables, and loads fonts all in one method. A library consumer shouldn't need any of that.
-
-The sub-packages (`parser`, `token`, `image`, `color`) are already clean and decoupled. The work is primarily about extracting the glue code into an importable package with a clean API.
+- `main.go` — entry point
+- `root.go` — Cobra command, flag binding, orchestration (`RunRootCommand`)
+- `config/` — mixes CLI I/O (stdin, terminal detection, file creation, env vars, OS font detection) with pure logic (color parsing, text normalization, font loading)
+- `internal/global/` — app name, version constants for the CLI
+- `log/` — stderr logging for CLI warnings
+- `completions/` — shell completions
 
 ---
 
-## Phase 1: Create the `textimg` library package
+## Phase 1: Create the top-level library API
 
-Create a new top-level package `github.com/jiro4989/textimg/v3/textimg` (or simply reorganize so the module root itself is the library, with `cmd/textimg` for the CLI — but the less disruptive approach is a new sub-package).
+Make the module root (`package textimg`) the library entry point. Today the root is `package main`; it becomes `package textimg`.
 
-### 1a. Define the public API types
+### 1a. Define the public API
 
-Create `textimg/textimg.go` with a clean options struct and render function:
+Create `textimg.go` (replacing `main.go` and `root.go`):
 
 ```go
 package textimg
 
 // Option configures text-to-image rendering.
 type Option struct {
-    // Text input (joined with newlines if multiple)
-    Texts []string
-
-    // Colors (parsed RGBA values, not strings)
+    // Colors
     ForegroundColor color.RGBA
     BackgroundColor color.RGBA
 
-    // Font configuration
-    FontFace      font.Face
-    EmojiFontFace font.Face // optional
-    EmojiDir      string    // optional, path to emoji image directory
+    // Font
+    FontFace      font.Face  // required
+    EmojiFontFace font.Face  // optional
+    EmojiDir      string     // optional, path to emoji image directory
     UseEmojiFont  bool
-    FontSize      int       // default: 20
+    FontSize      int        // default: 20
 
-    // Output format: "png", "jpg", "jpeg", "gif"
+    // Output format: ".png", ".jpg", ".jpeg", ".gif"
     Format string
 
-    // Animation options
+    // Animation
     Animation          bool
     AnimationDelay     int  // centiseconds between frames
     AnimationLineCount int  // lines per frame
-    SlideAnimation     bool
-    SlideWidth         int
-    SlideForever       bool
 
-    // Resize options (0 = no resize)
+    // Slide animation
+    SlideAnimation bool
+    SlideWidth     int
+    SlideForever   bool
+
+    // Resize (0 = no resize)
     ResizeWidth  int
     ResizeHeight int
 }
+
+// Render converts ANSI-colored text lines into an image and writes it to w.
+func Render(w io.Writer, texts []string, opt *Option) error
 ```
 
-### 1b. Implement the core `Render` function
+`Render` absorbs the orchestration from `RunRootCommand`:
+1. Normalize texts (tabs, zero-width chars)
+2. Apply slide animation transformation if enabled
+3. Parse ANSI via `parser.Parse()`
+4. Compute dimensions, handle proportional resize
+5. Build `image.ImageParam`, call `NewImage` / `Draw` / `Encode`
 
-Move the orchestration logic from `root.go:RunRootCommand` into a `Render(w io.Writer, opt *Option) error` function:
-
-```go
-// Render converts colored text to an image and writes it to w.
-func Render(w io.Writer, opt *Option) error
-```
-
-This function will:
-1. Normalize texts (tabs, zero-width characters) — extracted from `config`
-2. Handle slide animation text transformation — extracted from `config`
-3. Parse ANSI sequences via `parser.Parse()`
-4. Compute dimensions via `tokens.MaxStringWidth()` / `tokens.StringLines()`
-5. Build `image.ImageParam` and call `image.NewImage()` / `Draw()` / `Encode()`
-
-### 1c. Add convenience helpers
+### 1b. Expose convenience helpers
 
 ```go
 // ParseColor converts a color name ("red", "white") or "R,G,B,A" string to RGBA.
-// Extracted from config.optionColorStringToRGBA — useful for library consumers.
 func ParseColor(s string) (color.RGBA, error)
 
-// LoadFontFace loads a font face from a file path.
-// Extracted from config.readFace.
+// LoadFontFace loads a font face from a TTF/OTC/TTC file.
 func LoadFontFace(path string, index int, size float64) (font.Face, error)
 
-// DefaultFontFace returns the built-in Go font face at the given size.
+// DefaultFontFace returns the built-in Go monospace font at the given size.
 func DefaultFontFace(size float64) font.Face
 ```
 
----
-
-## Phase 2: Refactor `config` to separate CLI concerns from reusable logic
-
-### 2a. Extract pure functions out of `config`
-
-Move these functions from `config/config.go` into the `textimg` library package (they are pure transformations with no CLI/OS dependency):
-
-| Function | Current location | Why move |
-|---|---|---|
-| `optionColorStringToRGBA` | `config/config.go` | Pure color parsing, useful to library users |
-| `normalizeTexts` | `config/config.go` | Pure text transformation |
-| `removeZeroWidthCharacters` | `config/config.go` | Pure text transformation |
-| `toSlideStrings` | `config/config.go` | Pure text transformation |
-| `readFace` | `config/face.go` | Font loading, useful to library users |
-
-### 2b. Keep CLI-specific logic in `config`
-
-These stay in `config` because they are inherently CLI concerns:
-
-- `readStdin()` — reads from os.Stdin
-- `setWriter()` — terminal detection, file creation
-- `outputImageDir()` — shellgei-specific path logic
-- `addTimeStampToOutPath()` / `addNumberSuffixToOutPath()` — file naming
-- `SetFontFileAndFontIndex()` — OS-specific font detection
-- `Config.Adjust()` — orchestrates all CLI setup (but will call library helpers where possible)
-
-### 2c. Update `Config.Adjust()` to delegate to library functions
-
-After the extraction, `Config.Adjust()` calls library functions for the pure parts:
-
-```go
-func (a *Config) Adjust(args []string, ev EnvVars) error {
-    // ... CLI-specific setup (paths, env vars, writer) ...
-
-    a.ForegroundColor, err = textimg.ParseColor(a.Foreground)  // was: optionColorStringToRGBA
-    a.Texts = readInputText(args)                               // stays in config (reads stdin)
-    a.Texts = textimg.NormalizeTexts(a.Texts)                   // delegates to library
-    a.FontFace, err = textimg.LoadFontFace(...)                 // delegates to library
-    // ...
-}
-```
+These are extracted from `config/config.go` (`optionColorStringToRGBA`) and `config/face.go` (`readFace`).
 
 ---
 
-## Phase 3: Slim down `root.go` to a thin CLI wrapper
+## Phase 2: Delete CLI code
 
-After Phases 1-2, `RunRootCommand` becomes a thin adapter:
+Remove everything that only exists to support the CLI:
 
-```go
-func RunRootCommand(c config.Config, args []string, envs config.EnvVars) error {
-    if c.PrintEnvironments {
-        config.PrintEnvs()
-        return nil
-    }
-    if err := c.Adjust(args, envs); err != nil {
-        return err
-    }
-    defer c.Writer.Close()
-
-    opt := &textimg.Option{
-        Texts:           c.Texts,
-        ForegroundColor: c.ForegroundColor,
-        BackgroundColor: c.BackgroundColor,
-        FontFace:        c.FontFace,
-        EmojiFontFace:   c.EmojiFontFace,
-        FontSize:        c.FontSize,
-        Format:          c.FileExtension,
-        // ... remaining fields ...
-    }
-    return textimg.Render(c.Writer, opt)
-}
-```
-
-The image dimension calculation and `complementWidthHeight` logic currently in `root.go` moves into `textimg.Render()`.
+| Delete | Reason |
+|--------|--------|
+| `main.go` | CLI entry point |
+| `root.go` | Cobra command + flag binding |
+| `root_test.go` | Tests the CLI command |
+| `root_common_test.go` | CLI test helpers |
+| `root_on_docker_test.go` | Docker-specific CLI tests |
+| `config/` (entire package) | CLI config: stdin reading, terminal detection, file creation, env vars, OS font detection, shellgei paths, timestamps, numbered files |
+| `internal/global/` | CLI app name + version |
+| `log/` | CLI stderr logging |
+| `completions/` | Shell completions |
+| `scripts/` | CLI utility scripts |
+| `Dockerfile`, `docker-compose.yml` | CLI Docker setup |
+| `.goreleaser.yml` (if present) | CLI release config |
 
 ---
 
-## Phase 4: Add library-level tests
+## Phase 3: Absorb pure logic from deleted packages
 
-### 4a. Unit tests for `textimg` package
+Before deleting `config/`, extract and relocate the pure functions into the library root:
 
-Test the `Render` function end-to-end with known inputs:
+| Function | Source | Destination | New name |
+|----------|--------|-------------|----------|
+| `optionColorStringToRGBA` | `config/config.go` | `textimg.go` or `color.go` (root) | `ParseColor` |
+| `readFace` | `config/face.go` | `font.go` (root) | `LoadFontFace` |
+| `normalizeTexts` | `config/config.go` | `textimg.go` (internal) | `normalizeTexts` (unexported) |
+| `removeZeroWidthCharacters` | `config/config.go` | `textimg.go` (internal) | `removeZeroWidthCharacters` (unexported) |
+| `toSlideStrings` | `config/config.go` | `textimg.go` (internal) | `toSlideStrings` (unexported) |
+| `complementWidthHeight` | `root.go` | `textimg.go` (internal) | `complementWidthHeight` (unexported) |
+| `validateInputText` | `config/config.go` | `textimg.go` (internal) | `validateInputText` (unexported) |
 
-- Plain text to PNG (verify output is valid PNG)
-- ANSI-colored text to PNG
-- Animation to GIF
-- Resize options
-- Error cases (empty input, invalid format)
+---
 
-### 4b. Test the extracted helpers
+## Phase 4: Clean up dependencies
 
+### 4a. Remove CLI-only dependencies from `go.mod`
+
+| Remove | Reason |
+|--------|--------|
+| `github.com/spf13/cobra` | CLI framework |
+| `golang.org/x/term` | Terminal detection (`isTerminal`) |
+
+### 4b. Keep library dependencies
+
+| Keep | Reason |
+|------|--------|
+| `golang.org/x/image` | Font rendering, image scaling |
+| `github.com/mattn/go-runewidth` | Character width calculation |
+| `github.com/oliamb/cutter` | Animation frame cropping |
+| `github.com/stretchr/testify` | Testing |
+
+### 4c. Update module path (optional, decide later)
+
+The module is currently `github.com/jiro4989/textimg/v3`. Since this is a fork, the module path may need to change to match the fork's GitHub path. This is a separate decision.
+
+---
+
+## Phase 5: Preserve and adapt tests
+
+### 5a. Keep sub-package tests unchanged
+
+Tests in `parser/`, `token/`, `image/`, `color/` are already independent of the CLI and continue to work as-is.
+
+### 5b. Port relevant config tests
+
+Some tests in `config/config_test.go` exercise pure logic that moves to the library root:
+
+- `optionColorStringToRGBA` tests → `ParseColor` tests
+- `normalizeTexts` tests → keep as-is (test the unexported function in same package)
+- `toSlideStrings` tests → keep as-is
+- `removeZeroWidthCharacters` tests → keep as-is
+
+Discard tests for CLI-only logic (stdin reading, file path manipulation, env vars, writer setup).
+
+### 5c. Add new library-level tests
+
+- `Render` end-to-end: plain text → valid PNG bytes
+- `Render` with ANSI colors → verify output is valid image
+- `Render` with animation → valid GIF
+- `Render` error cases: empty input, unsupported format
 - `ParseColor` with named colors, RGBA strings, invalid input
-- `LoadFontFace` with valid/missing/invalid font files
-- `NormalizeTexts` with tabs, zero-width characters
-
-### 4c. Preserve existing tests
-
-Existing tests in `config/`, `parser/`, `token/`, `image/`, and `root_test.go` should continue to pass. The `root_test.go` integration tests validate the full CLI pipeline and serve as regression tests.
+- `LoadFontFace` with valid/missing/invalid files
 
 ---
 
-## Phase 5: Documentation and examples
+## Phase 6: Documentation
 
-### 5a. Package documentation
+### 6a. Package doc comment
 
-Add a package doc comment to `textimg/textimg.go` with a usage example:
+Add a doc comment to `textimg.go` with a usage example showing `Render`.
 
-```go
-// Package textimg converts text with ANSI color escape sequences into images.
-//
-// Example:
-//
-//     face := textimg.DefaultFontFace(20)
-//     opt := &textimg.Option{
-//         Texts:           []string{"\x1b[31mHello\x1b[0m World"},
-//         ForegroundColor: color.RGBA{255, 255, 255, 255},
-//         BackgroundColor: color.RGBA{0, 0, 0, 255},
-//         FontFace:        face,
-//         FontSize:        20,
-//         Format:          "png",
-//     }
-//     f, _ := os.Create("output.png")
-//     defer f.Close()
-//     textimg.Render(f, opt)
-package textimg
+### 6b. Testable example
+
+Add `Example_render` in `example_test.go` that appears in `go doc`.
+
+### 6c. Update README
+
+Replace the CLI-focused README with library usage documentation.
+
+---
+
+## Final file layout
+
 ```
-
-### 5b. Testable example
-
-Add an `Example` function in `textimg/example_test.go` that appears in `go doc` output.
-
----
-
-## Summary of file changes
-
-| Action | Path | Description |
-|--------|------|-------------|
-| **Create** | `textimg/textimg.go` | Main library API: `Option`, `Render()` |
-| **Create** | `textimg/color.go` | `ParseColor()` — extracted from `config` |
-| **Create** | `textimg/font.go` | `LoadFontFace()`, `DefaultFontFace()` — extracted from `config/face.go` |
-| **Create** | `textimg/normalize.go` | `NormalizeTexts()`, `toSlideStrings()` — extracted from `config` |
-| **Create** | `textimg/textimg_test.go` | Library unit tests |
-| **Create** | `textimg/example_test.go` | Testable usage example |
-| **Modify** | `config/config.go` | Remove moved functions, delegate to `textimg` package |
-| **Modify** | `config/face.go` | Remove `readFace`, delegate to `textimg.LoadFontFace` |
-| **Modify** | `root.go` | Replace inline orchestration with `textimg.Render()` call |
-| **No change** | `parser/`, `token/`, `image/`, `color/`, `log/` | Already clean, no modifications needed |
+textimg/
+├── textimg.go            # Render(), Option{} — main library API
+├── color.go              # ParseColor() — extracted from config
+├── font.go               # LoadFontFace(), DefaultFontFace() — extracted from config/face.go
+├── normalize.go          # normalizeTexts, removeZeroWidthCharacters, toSlideStrings (unexported)
+├── textimg_test.go       # Library-level tests
+├── example_test.go       # Testable examples for go doc
+├── go.mod                # Updated (cobra + term removed)
+├── go.sum                # Updated
+│
+├── parser/               # Unchanged — ANSI escape sequence parsing
+│   ├── parser.go
+│   ├── grammar.peg
+│   ├── grammar.peg.go
+│   └── parser_test.go
+│
+├── token/                # Unchanged — token types
+│   ├── token.go
+│   └── token_test.go
+│
+├── image/                # Unchanged — image rendering + encoding
+│   ├── image.go
+│   ├── encode.go
+│   └── util.go
+│
+├── color/                # Unchanged — color palettes
+│   └── color.go
+│
+├── testdata/             # Trimmed to files needed by remaining tests
+│   ├── in/
+│   └── out/
+│
+└── README.md             # Rewritten for library usage
+```
 
 ## Dependency direction
 
 ```
-cmd (main) → config → textimg (library)
-                         ↓
-                   parser, token, image, color
+textimg (library root)
+    ├── parser
+    ├── token
+    ├── image
+    │     ├── token
+    │     └── color
+    └── color
 ```
 
-The `textimg` library package depends only on the existing sub-packages (`parser`, `token`, `image`, `color`) and the standard library. The `config` package depends on `textimg` for helpers. The `main` package depends on both.
+No circular dependencies. All arrows point downward.
 
 ## Risks and considerations
 
-- **Import cycle prevention**: The new `textimg` package must not import `config`. The dependency flows one way: `config` → `textimg` → `parser/token/image/color`.
-- **Breaking changes**: The sub-packages (`parser`, `token`, `image`, `color`) retain their existing APIs. No breaking changes for anyone importing those directly.
-- **`go 1.17` compatibility**: The plan uses no language features beyond Go 1.17.
-- **Alternative: `cmd/textimg` layout**: A more idiomatic Go approach would move the CLI into `cmd/textimg/` and make the module root the library. This is more disruptive (changes import paths for all sub-packages) and could be done as a follow-up if desired.
+- **Module path**: If the fork lives at a different GitHub path (e.g., `github.com/cboone/textimg`), the module path in `go.mod` and all internal imports need updating. This is mechanical but touches every file.
+- **`go 1.17` compatibility**: Nothing in this plan requires newer Go features. Consider bumping the minimum to a supported Go version as a separate decision.
+- **Sub-package API stability**: The `parser`, `token`, `image`, and `color` packages retain their existing APIs. No breaking changes for anyone importing those directly.
+- **PEG parser regeneration**: `grammar.peg.go` is generated. The `grammar.peg` file and generation instructions should be preserved.
